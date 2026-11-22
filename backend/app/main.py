@@ -287,7 +287,16 @@ async def websocket_endpoint(websocket: WebSocket, token: str = Query(...)):
 
 from starlette.types import Scope
 
-# ── 静态文件伺服（完全对齐 Anime-Manager）──────────────────────
+# ── 静态文件伺服 ────────────────────────────────────────────
+# 入口 HTML / Service Worker 一律禁缓存：只要入口是旧的，页面引用的 chunk
+# 哈希就对应上一次构建的文件名，新构建里根本不存在。
+_NO_STORE_HEADERS = {
+    "Cache-Control": "no-store, no-cache, must-revalidate, max-age=0",
+    "Pragma": "no-cache",
+    "Expires": "0",
+}
+
+
 class NoCacheStaticFiles(StaticFiles):
     """对入口文件和 PWA 相关文件禁用浏览器缓存，避免更新后不生效。"""
 
@@ -300,14 +309,17 @@ class NoCacheStaticFiles(StaticFiles):
     async def get_response(self, path: str, scope: Scope):
         response = await super().get_response(path, scope)
         request_path = scope.get("path", "")
+        content_type = response.headers.get("content-type", "")
         if (
             path in ("", "/", "index.html")
             or request_path in ("/", "/index.html", "/sw.js")
             or request_path.startswith("/workbox-")
+            # html=True 时 StaticFiles 自己也会对目录/入口返回 index.html，
+            # 同样必须禁缓存，否则浏览器可能把旧入口 HTML 缓存下来
+            or content_type.startswith("text/html")
         ):
-            response.headers["Cache-Control"] = "no-store, no-cache, must-revalidate, max-age=0"
-            response.headers["Pragma"] = "no-cache"
-            response.headers["Expires"] = "0"
+            for key, value in _NO_STORE_HEADERS.items():
+                response.headers[key] = value
         return response
 
 # 挂载图标目录（必须在 "/" 挂载之前注册）
@@ -321,13 +333,54 @@ app.include_router(api_router, prefix="/api")
 # favicon.ico / pwa 图标 / manifest 全部由 StaticFiles 直接伺服，
 # content-type、ETag、304、HEAD 均为原生正确行为。
 DIST_DIR = "./static"
+
+# SPA 兜底：只有「浏览器导航」才回退到 index.html。
+# 资源类请求（/assets/*.js、/assets/*.css、/nav_icons/*、/api/*…）缺失时必须返回 404，
+# 否则旧页面请求「上一次构建已删除的 chunk」会拿到 200 + text/html，
+# 浏览器报 “Expected a JavaScript-or-Wasm module script ... MIME type text/html”，
+# 页面从此卡住，只能强制刷新恢复（该 HTML 还可能被缓存，普通刷新都不一定好）。
+_NON_NAVIGATION_PREFIXES = (
+    "/api",
+    "/ws",
+    "/assets",
+    "/nav_icons",
+    "/nav_backgrounds",
+)
+_NAVIGATION_ACCEPT_TOKENS = ("text/html", "application/xhtml+xml")
+
+
+def _is_spa_navigation(request: Request) -> bool:
+    """判断该 404 是否应该用 index.html 兜底（仅真实页面导航）。"""
+    if request.method not in ("GET", "HEAD"):
+        return False
+
+    path = request.url.path
+    for prefix in _NON_NAVIGATION_PREFIXES:
+        if path == prefix or path.startswith(prefix + "/"):
+            return False
+
+    accept = request.headers.get("accept", "").lower()
+    if not any(token in accept for token in _NAVIGATION_ACCEPT_TOKENS):
+        return False
+
+    # 带扩展名的路径一律视为静态资源（.js/.css/.map/.png/.ico…）
+    last_segment = path.rsplit("/", 1)[-1]
+    if "." in last_segment:
+        return False
+
+    return True
+
+
 if os.path.exists(DIST_DIR):
     app.mount("/", NoCacheStaticFiles(directory=DIST_DIR, html=True), name="static")
 
     @app.exception_handler(404)
-    async def spa_fallback(request, exc):
-        if not request.url.path.startswith("/api"):
-            return FileResponse(os.path.join(DIST_DIR, "index.html"))
+    async def spa_fallback(request: Request, exc):
+        if _is_spa_navigation(request):
+            response = FileResponse(os.path.join(DIST_DIR, "index.html"))
+            for key, value in _NO_STORE_HEADERS.items():
+                response.headers[key] = value
+            return response
         return JSONResponse(status_code=404, content={"detail": "Not Found"})
 
 if __name__ == "__main__":
