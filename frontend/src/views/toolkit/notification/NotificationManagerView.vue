@@ -101,6 +101,13 @@ const EVENT_GROUPS = [
       { value: 'image_builder.task_completed', label: '构建完成' },
     ]
   },
+  {
+    group: '到期提醒',
+    icon: 'mdi-calendar-clock-outline',
+    events: [
+      { value: 'expiry.reminder', label: '服务到期提醒' },
+    ]
+  },
 ]
 
 // 所有事件的 flat 列表（用于 "全部订阅" 等）

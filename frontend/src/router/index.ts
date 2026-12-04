@@ -212,6 +212,12 @@ const routes: RouteRecordRaw[] = [
     component: () => import('@/views/toolkit/bookmark/BookmarkManagerView.vue'),
     meta: { requiresAuth: true, title: '书签管理', group: 'config' },
   },
+  {
+    path: '/toolkit/expiry-reminder',
+    name: 'expiryReminder',
+    component: () => import('@/views/toolkit/expiry/ExpiryReminderView.vue'),
+    meta: { requiresAuth: true, title: '到期提醒', group: 'config' },
+  },
   // ── 设置 ──
   {
     path: '/settings',

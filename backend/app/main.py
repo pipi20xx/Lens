@@ -156,6 +156,10 @@ async def startup_event():
     # 启动会话清理任务调度器
     from app.services.session_cleanup_service import SessionCleanupService
     asyncio.create_task(SessionCleanupService.start_scheduler())
+
+    # 启动到期提醒巡检调度器（每天扫描到期记录并推送通知）
+    from app.services.expiry_reminder_service import ExpiryReminderService
+    asyncio.create_task(ExpiryReminderService.start_scheduler())
     
     # 启动 Docker 自动更新调度器
     from app.services.docker_service import DockerService

@@ -174,6 +174,7 @@ const navGroups = [
       { title: '账户管理', icon: 'mdi-account-cog-outline', to: '/toolkit/account-manager' },
       { title: '外部控制', icon: 'mdi-api', to: '/toolkit/external-control' },
       { title: '书签管理', icon: 'mdi-bookmark-outline', to: '/toolkit/bookmark-manager' },
+      { title: '到期提醒', icon: 'mdi-calendar-clock-outline', to: '/toolkit/expiry-reminder' },
     ],
   },
 ]
