@@ -115,7 +115,11 @@ export function prepareGlassWebGLContext(canvas: HTMLCanvasElement) {
     alpha: true,
     antialias: false,
     depth: true,
-    failIfMajorPerformanceCaveat: false,
+    // 对齐 MoviePilot v3 的 createDecorativeWebGLContext：拒绝浏览器标记为「显著性能受限」
+    // 的上下文（例如 GPU 进程崩溃后回退的 SwiftShader 软件渲染）。
+    // 否则这里仍会拿到软件 WebGL2，把那段极重的 fragment shader 丢到 CPU 上同步编译，
+    // 表现为「界面已显示但整页卡死」。拿不到上下文时上层会自动回退 CSS 玻璃。
+    failIfMajorPerformanceCaveat: true,
     powerPreference: 'high-performance',
     premultipliedAlpha: true,
     preserveDrawingBuffer: false,

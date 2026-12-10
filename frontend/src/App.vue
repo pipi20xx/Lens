@@ -1,6 +1,6 @@
 <script setup lang="ts">
-import { ref, watch, computed, onMounted, defineAsyncComponent } from 'vue'
-import { useRoute } from 'vue-router'
+import { ref, watch, computed, onMounted, nextTick, defineAsyncComponent } from 'vue'
+import { useRoute, useRouter } from 'vue-router'
 import { useTheme } from 'vuetify'
 import { useThemeStore, useSystemStore } from '@/stores'
 import { isThemeDark, themeStyle, type AppTheme } from '@/stores/useThemeStore'
@@ -25,6 +25,7 @@ import {
 import { useThemeCustomizer } from '@/glass/host/useThemeCustomizer'
 
 const route = useRoute()
+const router = useRouter()
 const theme = useTheme()
 const themeStore = useThemeStore()
 const systemStore = useSystemStore()
@@ -107,7 +108,8 @@ watch(() => themeCustomizerSettings.value.primaryColor, (primaryColor) => {
 // ── 玻璃壁纸与光学层管理 ──────────────────────────────────────
 
 // 玻璃光学层（异步加载，避免首屏阻塞）
-const GlassOpticalLayer = defineAsyncComponent(() => import('@/glass/components/GlassOpticalLayer.vue'))
+const loadGlassOpticalLayer = () => import('@/glass/components/GlassOpticalLayer.vue')
+const GlassOpticalLayer = defineAsyncComponent(loadGlassOpticalLayer)
 
 // 玻璃壁纸与光学设置
 const glass = useGlassWallpaper()
@@ -121,6 +123,105 @@ const isBackgroundCrossfading = ref(false)
 const backgroundCrossfadeStartedAt = ref(0)
 const BACKGROUND_CROSSFADE_DURATION_MS = 1500
 
+// ── 启动屏 / 首屏就绪门（对齐 Anime-Manager App.vue）────────────────
+// 目的：把「three 下载 + 着色器编译」等冷启动开销挡在启动屏之后，
+// 避免用户看到「页面已显示、却整页卡死无法操作」。最多等 LAUNCH_MAX_WAIT_MS，
+// 超时也会强制放行，绝不会被某个慢请求永久挡住。
+const LAUNCH_MIN_VISIBLE_MS = 320
+const LAUNCH_MAX_WAIT_MS = 1200
+const LAUNCH_EXIT_DURATION_MS = 180
+
+function getLaunchNow() {
+  return performance.now()
+}
+
+const launchStartedAt = (() => {
+  const fromDom = Number.parseFloat(document.documentElement.dataset.launchStartedAt || '')
+  return Number.isFinite(fromDom) ? fromDom : getLaunchNow()
+})()
+
+function getRemainingLaunchBudget() {
+  return Math.max(0, LAUNCH_MAX_WAIT_MS - (getLaunchNow() - launchStartedAt))
+}
+
+/** 在预算内等待某个启动任务；超时或失败都放行，不阻塞外壳交接。 */
+async function waitForLaunchTask(task: Promise<unknown>, timeoutMs: number, label: string) {
+  const settled = task.catch(error => {
+    console.warn(`[Launch] ${label} 失败`, error)
+  })
+  if (timeoutMs <= 0) return
+  let timer: number | undefined
+  try {
+    await Promise.race([
+      settled,
+      new Promise<void>(resolve => {
+        timer = window.setTimeout(resolve, timeoutMs)
+      }),
+    ])
+  } finally {
+    if (timer !== undefined) window.clearTimeout(timer)
+  }
+}
+
+async function waitForMinimumLaunchVisibility() {
+  const remaining = LAUNCH_MIN_VISIBLE_MS - (getLaunchNow() - launchStartedAt)
+  if (remaining > 0) {
+    await new Promise<void>(resolve => window.setTimeout(resolve, remaining))
+  }
+}
+
+// 首路由就绪：启动屏退场前至少等它完成
+const initialRouteReadyPromise = router.isReady()
+// 首张壁纸预载 Promise；无壁纸场景（登录页）保持 null
+let initialBackgroundLoadPromise: Promise<void> | null = null
+
+/** 等待首路由、首张壁纸、一次 DOM 提交与一帧绘制，再交接给应用外壳。 */
+async function waitForInitialContentReady() {
+  const contentReady = (async () => {
+    await initialRouteReadyPromise
+    if (initialBackgroundLoadPromise) await initialBackgroundLoadPromise
+    await nextTick()
+    await new Promise<void>(resolve => window.requestAnimationFrame(() => resolve()))
+  })()
+  await waitForLaunchTask(contentReady, getRemainingLaunchBudget(), '首屏内容')
+}
+
+function removeLauncherNode() {
+  document.getElementById('loading-bg')?.remove()
+  const root = document.documentElement
+  delete root.dataset.launchLoading
+  root.style.removeProperty('overflow')
+  document.body.style.removeProperty('overflow')
+}
+
+/** 启动屏淡出后移除，并解除启动阶段的滚动锁定。 */
+async function animateAndRemoveLoader() {
+  const loadingBg = document.getElementById('loading-bg')
+  if (!loadingBg) {
+    removeLauncherNode()
+    return
+  }
+  loadingBg.classList.add('loading-complete')
+  await new Promise<void>(resolve => {
+    window.setTimeout(() => {
+      removeLauncherNode()
+      resolve()
+    }, LAUNCH_EXIT_DURATION_MS)
+  })
+}
+
+/** 检查启动就绪并移除启动屏；任何异常都兜底露出外壳，绝不卡在启动屏。 */
+async function removeLoadingWithStateCheck() {
+  try {
+    await waitForInitialContentReady()
+    await waitForMinimumLaunchVisibility()
+    await animateAndRemoveLoader()
+  } catch (error) {
+    console.warn('[Launch] 启动流程异常，直接露出应用外壳', error)
+    await animateAndRemoveLoader()
+  }
+}
+
 const isACG = computed(() => themeStore.appTheme === 'acg')
 const isLogin = computed(() => Boolean(systemStore.isLoggedIn))
 const shouldUseGlassBackgroundTreatment = computed(
@@ -133,6 +234,20 @@ const renderedBackgroundLayers = computed(() => backgroundLayers.value)
 const activeBackgroundImage = computed(() => glass.wallpaperUrl.value)
 const previousBackgroundImage = computed(() => glass.previousWallpaperUrl.value)
 const isBackgroundCrossfadingNow = computed(() => isBackgroundCrossfading.value)
+
+// 光学层组件与 Three 在「玻璃主题 + 非 CSS 档」下并行预载（对齐 Anime-Manager App.vue）。
+// 原实现只有组件挂载时才 import('three')，等于把下载 + 解析大 chunk 放到用户
+// 已经能看到页面的时刻；提前预载可把这段成本挪到首屏空闲期。
+watch(
+  () => isACG.value && glass.effectiveGlassSettings.value.glassQuality !== 'css',
+  enabled => {
+    if (!enabled) return
+    void Promise.all([loadGlassOpticalLayer(), import('three')]).catch(error => {
+      console.warn('[Glass] 光学层组件/Three 预载失败', error)
+    })
+  },
+  { immediate: true },
+)
 
 function getBackgroundDisplayUrl(layer: LoginBackgroundLayer): string {
   return layer.url
@@ -197,7 +312,10 @@ watch(activeBackgroundImage, async (newUrl, oldUrl) => {
   if (!newUrl) return
   if (newUrl === oldUrl) return
 
-  await preloadWallpaperCandidate(newUrl)
+  // 先预加载壁纸（CORS 检查 + tone 分析）；首张计入启动就绪门的等待项
+  const preloadTask = preloadWallpaperCandidate(newUrl)
+  if (!initialBackgroundLoadPromise) initialBackgroundLoadPromise = preloadTask.then(() => undefined)
+  await preloadTask
 
   // 立即开始交叉淡化：新图 standby→active 淡入，旧图 active→previous 淡出，
   // 与 WebGL 双纹理过渡共用同一 1.5s 时钟，避免旧图残影。
@@ -268,6 +386,8 @@ onMounted(() => {
   if (systemStore.isLoggedIn) {
     systemStore.connect()
   }
+  // 首屏就绪后移除启动屏（含 1.2s 兜底，最多等一会儿即呈现应用）
+  void removeLoadingWithStateCheck()
 })
 </script>
 
