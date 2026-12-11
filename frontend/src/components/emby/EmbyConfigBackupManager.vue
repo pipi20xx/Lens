@@ -4,6 +4,7 @@ import { embyBackupApi } from '@/api/embyBackup'
 import { useNotification } from '@/composables'
 import { useConfirm } from '@/composables'
 import GlassDialog from '@/components/common/GlassDialog.vue'
+import AsyncState from '@/components/common/AsyncState.vue'
 
 const props = defineProps<{
   category: 'users' | 'libraries'
@@ -86,9 +87,16 @@ watch(showModal, (val) => {
   </v-btn>
 
   <GlassDialog v-model="showModal" :max-width="750" icon="mdi-history" title="配置备份历史" :cancel-visible="false">
-  <div v-if="loading" class="text-center py-4"><v-progress-circular indeterminate color="primary" /></div>
-        <div v-else-if="!backups.length" class="text-center py-8 text-medium-emphasis">暂无备份数据</div>
-        <v-table v-else class="bg-transparent" density="compact">
+        <AsyncState
+          :loading="loading && !backups.length"
+          :empty="!loading && !backups.length"
+          empty-icon="mdi-history"
+          empty-title="暂无备份数据"
+        >
+          <template #loading>
+            <div class="text-center py-4"><v-progress-circular indeterminate color="primary" /></div>
+          </template>
+          <v-table class="bg-transparent" density="compact">
           <thead><tr><th>备份名称</th><th>备份时间</th><th class="text-right">操作</th></tr></thead>
           <tbody>
             <tr v-for="b in backups" :key="b.filename">
@@ -101,5 +109,6 @@ watch(showModal, (val) => {
             </tr>
           </tbody>
         </v-table>
+        </AsyncState>
 </GlassDialog>
 </template>

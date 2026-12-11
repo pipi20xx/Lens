@@ -4,6 +4,7 @@ import { notificationApi } from '@/api/notification'
 import { useNotification } from '@/composables'
 import { useConfirm } from '@/composables'
 import GlassDialog from '@/components/common/GlassDialog.vue'
+import AsyncState from '@/components/common/AsyncState.vue'
 
 const { success, error: showError } = useNotification()
 const { confirm } = useConfirm()
@@ -324,9 +325,17 @@ onMounted(() => {
           <v-btn prepend-icon="mdi-plus" variant="tonal" color="primary" size="small" @click="openAddBot">添加 Bot</v-btn>
         </div>
 
-        <v-progress-linear v-if="loading" indeterminate color="primary" class="mb-4" />
-
-        <div v-if="settings.bots?.length" class="card-grid">
+        <AsyncState
+          :loading="loading && !settings.bots?.length"
+          :empty="!loading && !settings.bots?.length"
+          empty-icon="mdi-robot-outline"
+          empty-title="暂无通知 Bot"
+          empty-description="点击右上角「添加 Bot」创建第一个通知通道"
+        >
+          <template #loading>
+            <v-progress-linear indeterminate color="primary" class="mb-4" />
+          </template>
+          <div class="card-grid">
           <v-card
             v-for="bot in settings.bots"
             :key="bot.id"
@@ -391,12 +400,7 @@ onMounted(() => {
             </div>
           </v-card>
         </div>
-
-        <div v-if="!loading && !settings.bots?.length" class="text-center py-12 text-medium-emphasis">
-          <v-icon size="64" color="grey" class="mb-4">mdi-robot-outline</v-icon>
-          <div>暂无通知 Bot</div>
-          <div class="text-caption mt-2">点击右上角「添加 Bot」创建第一个通知通道</div>
-        </div>
+        </AsyncState>
       </v-window-item>
 
       <!-- 通知设置 -->

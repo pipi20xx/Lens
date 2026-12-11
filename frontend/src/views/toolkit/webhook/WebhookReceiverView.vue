@@ -4,6 +4,7 @@ import { webhookApi } from '@/api/webhook'
 import { useNotification, useClipboard } from '@/composables'
 import { useConfirm } from '@/composables'
 import GlassDialog from '@/components/common/GlassDialog.vue'
+import AsyncState from '@/components/common/AsyncState.vue'
 
 const { success, error: showError } = useNotification()
 const { copy: copyToClipboard } = useClipboard()
@@ -145,16 +146,18 @@ onMounted(loadLogs)
       </v-card-title>
       <v-divider />
 
-      <v-progress-linear v-if="loading" indeterminate color="primary" class="ma-4" />
-
-      <div v-else-if="logs.length === 0" class="text-center py-12 text-medium-emphasis">
-        <v-icon size="64" color="grey" class="mb-4">mdi-webhook</v-icon>
-        <div>暂无 Webhook 日志</div>
-        <div class="text-caption mt-2">当 Emby 发送 Webhook 事件后，日志将在此显示</div>
-      </div>
-
-      <!-- 卡片式日志列表 -->
-      <div v-else class="d-flex flex-column ga-2 pa-4">
+      <AsyncState
+        :loading="loading && logs.length === 0"
+        :empty="!loading && logs.length === 0"
+        empty-icon="mdi-webhook"
+        empty-title="暂无 Webhook 日志"
+        empty-description="当 Emby 发送 Webhook 事件后，日志将在此显示"
+      >
+        <template #loading>
+          <v-progress-linear indeterminate color="primary" class="ma-4" />
+        </template>
+        <!-- 卡片式日志列表 -->
+        <div class="d-flex flex-column ga-2 pa-4">
         <v-card
           v-for="(log, idx) in logs"
           :key="idx"
@@ -208,6 +211,7 @@ onMounted(loadLogs)
           </div>
         </v-card>
       </div>
+      </AsyncState>
     </v-card>
 
     <!-- 原始 JSON 弹窗 -->

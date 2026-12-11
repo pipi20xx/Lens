@@ -7,6 +7,7 @@ import { useConfirm } from '@/composables'
 import EmbyConfigBackupManager from '@/components/emby/EmbyConfigBackupManager.vue'
 import GlassDialog from '@/components/common/GlassDialog.vue'
 import SecretField from '@/components/common/SecretField.vue'
+import AsyncState from '@/components/common/AsyncState.vue'
 
 const { success, error: showError } = useNotification()
 const { confirm } = useConfirm()
@@ -176,12 +177,15 @@ onMounted(loadUsers)
 
       <!-- 用户卡片列表 -->
       <v-card-text class="pa-4">
-        <v-progress-linear v-if="loading" indeterminate color="primary" class="mb-4" />
-        <div v-else-if="!users.length" class="text-center py-12 text-medium-emphasis">
-          <v-icon size="64" color="grey" class="mb-4">mdi-account-off-outline</v-icon>
-          <div>暂无用户数据</div>
-        </div>
-        <div v-else>
+        <AsyncState
+          :loading="loading && !users.length"
+          :empty="!loading && !users.length"
+          empty-icon="mdi-account-off-outline"
+          empty-title="暂无用户数据"
+        >
+          <template #loading>
+            <v-progress-linear indeterminate color="primary" class="mb-4" />
+          </template>
           <div class="card-grid">
             <v-card
               v-for="user in users"
@@ -227,7 +231,7 @@ onMounted(loadUsers)
               </div>
             </v-card>
           </div>
-        </div>
+        </AsyncState>
       </v-card-text>
     </v-card>
 

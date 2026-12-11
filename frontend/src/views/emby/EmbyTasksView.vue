@@ -2,6 +2,7 @@
 import { ref, computed, onMounted, onUnmounted } from 'vue'
 import { embyTasksApi } from '@/api/embyTasks'
 import { useNotification } from '@/composables'
+import AsyncState from '@/components/common/AsyncState.vue'
 
 const { success, error: showError } = useNotification()
 
@@ -130,17 +131,16 @@ onUnmounted(() => {
       </div>
     </v-card>
 
-    <!-- 加载中 -->
-    <v-progress-linear v-if="loading" indeterminate color="primary" class="mb-4" />
-
-    <!-- 空状态 -->
-    <div v-else-if="!tasks.filter(t => !t.IsHidden).length" class="text-center py-12 text-medium-emphasis">
-      <v-icon size="64" color="grey" class="mb-4">mdi-clipboard-text-off-outline</v-icon>
-      <div>未发现计划任务</div>
-    </div>
-
-    <!-- 分类分组任务卡片 -->
-    <div v-else>
+    <!-- 任务列表（首屏加载 / 空态 / 内容 三态统一） -->
+    <AsyncState
+      :loading="loading && !tasks.filter(t => !t.IsHidden).length"
+      :empty="!loading && !tasks.filter(t => !t.IsHidden).length"
+      empty-icon="mdi-clipboard-text-off-outline"
+      empty-title="未发现计划任务"
+    >
+      <template #loading>
+        <v-progress-linear indeterminate color="primary" class="mb-4" />
+      </template>
       <div v-for="(group, category) in groupedTasks" :key="category" class="mb-6">
         <div class="d-flex align-center mb-3">
           <v-icon :color="getCategoryColor(category)" class="mr-2">{{ getCategoryIcon(category) }}</v-icon>
@@ -215,7 +215,7 @@ onUnmounted(() => {
           </v-card>
         </div>
       </div>
-    </div>
+    </AsyncState>
   </v-container>
 </template>
 

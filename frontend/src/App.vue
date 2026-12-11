@@ -5,6 +5,7 @@ import { useTheme } from 'vuetify'
 import { useThemeStore, useSystemStore } from '@/stores'
 import { isThemeDark, themeStyle, type AppTheme } from '@/stores/useThemeStore'
 import DefaultLayout from '@/layouts/DefaultLayout.vue'
+import RouteProgressBar from '@/components/common/RouteProgressBar.vue'
 import {
   useGlassWallpaper,
   isChromiumFixedShellBackplateBrowser,
@@ -398,6 +399,8 @@ onMounted(() => {
       'app-wrapper--background-transition': isBackgroundCrossfadingNow,
     }"
   >
+    <!-- 全局路由切换顶部进度条 -->
+    <RouteProgressBar />
     <!-- 壁纸背景层 -->
     <div
       v-if="shouldLoadBackgroundImages && shouldUseGlassBackgroundTreatment && renderedBackgroundLayers.length > 0"

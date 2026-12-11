@@ -43,7 +43,61 @@
 }
 
 /* ============================================================
- * 4. prefers-reduced-motion
+ * 4. 内容淡入 / 路由切换过渡（对标 Anime-Manager）
+ * ============================================================ */
+
+/**
+ * .am-fade-in — 内容轻微上移淡入
+ * 用于异步数据就绪后，把骨架/加载态切换成真实内容时做一次柔和的出场动画，
+ * 避免内容「硬切」闪烁。尊重系统「减少动态效果」偏好。
+ */
+@keyframes am-fade-in {
+  from {
+    opacity: 0;
+    transform: translateY(6px);
+  }
+  to {
+    opacity: 1;
+    transform: none;
+  }
+}
+
+.am-fade-in {
+  animation: am-fade-in 0.28s ease both;
+}
+
+/**
+ * page-fade — 路由切换过渡（非玻璃/ACG 主题可整体启用）
+ * 更柔和的页面进出场，替代生硬的瞬时切换。
+ */
+.page-fade-enter-active,
+.page-fade-leave-active {
+  transition:
+    opacity 0.18s ease,
+    transform 0.18s ease;
+}
+
+.page-fade-enter-from {
+  opacity: 0;
+  transform: translateY(6px);
+}
+
+.page-fade-leave-to {
+  opacity: 0;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .am-fade-in {
+    animation: none;
+  }
+  .page-fade-enter-active,
+  .page-fade-leave-active {
+    transition: none;
+  }
+}
+
+/* ============================================================
+ * 5. prefers-reduced-motion
  * ============================================================ */
 @media (prefers-reduced-motion: reduce) {
   *, *::before, *::after {

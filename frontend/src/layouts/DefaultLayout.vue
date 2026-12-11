@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { ref, computed, onMounted, onUnmounted, watch, defineAsyncComponent, nextTick } from 'vue'
+import { ref, computed, onMounted, onUnmounted, watch, defineAsyncComponent, nextTick, onErrorCaptured } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import { useThemeStore, useSystemStore } from '@/stores'
 import ConfirmDialog from '@/components/common/ConfirmDialog.vue'
@@ -56,6 +56,19 @@ const route = useRoute()
 const router = useRouter()
 const themeStore = useThemeStore()
 const systemStore = useSystemStore()
+
+// --- 页面级错误边界：单个页面渲染/生命周期异常时兜底，避免整站白屏 ---
+const pageError = ref<Error | null>(null)
+onErrorCaptured((err, _instance, info) => {
+  console.error('[PageError]', info, err)
+  pageError.value = err instanceof Error ? err : new Error(String(err))
+  return false
+})
+function retryPage() {
+  pageError.value = null
+  router.go(0)
+}
+watch(() => route.fullPath, () => { pageError.value = null })
 
 const username = ref(localStorage.getItem('lens_username') || 'admin')
 const appVersion = __APP_VERSION__ as string
@@ -529,7 +542,17 @@ onUnmounted(() => {
     <v-main ref="layoutMainRef" class="layout-content-wrapper">
       <main class="layout-page-content">
         <section class="page-content-container">
-          <router-view v-slot="{ Component }">
+          <div
+            v-if="pageError"
+            class="d-flex flex-column align-center justify-center text-center pa-12"
+            style="min-height: 50vh"
+          >
+            <v-icon icon="mdi-alert-circle-outline" size="48" color="error" class="mb-3" />
+            <div class="text-h6 font-weight-medium mb-1">页面出错了</div>
+            <div class="text-body-2 text-medium-emphasis mb-4">{{ pageError.message }}</div>
+            <v-btn color="primary" prepend-icon="mdi-refresh" @click="retryPage">重试</v-btn>
+          </div>
+          <router-view v-else v-slot="{ Component }">
             <transition name="fade" mode="out-in">
               <component :is="Component" />
             </transition>

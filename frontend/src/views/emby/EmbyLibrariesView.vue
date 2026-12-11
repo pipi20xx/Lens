@@ -6,6 +6,7 @@ import { useNotification } from '@/composables'
 import { useConfirm } from '@/composables'
 import EmbyConfigBackupManager from '@/components/emby/EmbyConfigBackupManager.vue'
 import GlassDialog from '@/components/common/GlassDialog.vue'
+import AsyncState from '@/components/common/AsyncState.vue'
 
 const { success, error: showError } = useNotification()
 const { confirm } = useConfirm()
@@ -405,12 +406,15 @@ onMounted(loadLibraries)
       <v-divider />
 
       <v-card-text class="pa-4">
-        <v-progress-linear v-if="loading" indeterminate color="primary" class="mb-4" />
-        <div v-else-if="!libraries.length" class="text-center py-12 text-medium-emphasis">
-          <v-icon size="64" color="grey" class="mb-4">mdi-folder-off-outline</v-icon>
-          <div>暂无媒体库数据</div>
-        </div>
-        <div v-else>
+        <AsyncState
+          :loading="loading && !libraries.length"
+          :empty="!loading && !libraries.length"
+          empty-icon="mdi-folder-off-outline"
+          empty-title="暂无媒体库数据"
+        >
+          <template #loading>
+            <v-progress-linear indeterminate color="primary" class="mb-4" />
+          </template>
           <div class="card-grid">
             <v-card
               v-for="lib in libraries"
@@ -455,7 +459,7 @@ onMounted(loadLibraries)
               </div>
             </v-card>
           </div>
-        </div>
+        </AsyncState>
       </v-card-text>
     </v-card>
 

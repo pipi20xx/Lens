@@ -4,6 +4,9 @@ export { useNotification } from './useNotification'
 export { useClipboard } from './useClipboard'
 export { useDragScroll } from './useDragScroll'
 export { useWallpaperDevice, wallpaperDeviceLabel, WALLPAPER_DEVICE_OPTIONS } from './useWallpaperDevice'
+export { useAsyncList } from './useAsyncList'
+export type { AsyncListPage, UseAsyncListOptions } from './useAsyncList'
+export { useUnsavedGuard } from './useUnsavedGuard'
 
 // 已移除两个零引用 composable 的转出（2025 卡片/组件清理）：
 //   useInfiniteScroll — 全项目零使用；项目已启用 unplugin-auto-import，
