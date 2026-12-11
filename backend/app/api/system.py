@@ -18,7 +18,7 @@ import json
 
 router = APIRouter()
 
-CURRENT_VERSION = "v 3.4.3"
+CURRENT_VERSION = "v 3.4.4"
 DOCKER_IMAGE = "pipi20xx/lens"
 
 @router.get("/version")
