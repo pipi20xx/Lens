@@ -13,12 +13,14 @@ class BackupTaskSchema(BaseModel):
     schedule_type: str # 'cron', 'interval'
     schedule_value: str
     ignore_patterns: Optional[List[str]] = []
-    
+    # 选择性备份：只备份源目录下的这些相对子路径（目录或文件）；空 = 整个源目录
+    include_paths: Optional[List[str]] = []
+
     # 新增字段
     storage_type: str = "ssd" # 'ssd', 'hdd', 'cloud'
     compression_level: int = 1 # 1-9
     sync_strategy: str = "mirror" # 'mirror', 'incremental'
-    
+
     # 远程备份支持
     host_id: Optional[str] = "local" # 对应 docker_hosts 中的 id
 
@@ -32,6 +34,18 @@ class BackupTaskSchema(BaseModel):
     repo_format: str = "tar.gz"          # 'tar.gz' | 'zip'
     repo_ref: Optional[str] = ""         # 留空 = 各仓库自己的默认分支
 
+    # ===== 保留策略（P1）=====
+    retention_count: int = 0             # 最多保留份数；0 = 不限
+    retention_days: int = 0              # 最长保留天数；0 = 不限
+    # ===== 校验与通知（P1）=====
+    verify_after_backup: bool = False    # 备份完成后做一次完整性校验
+    notify: bool = True                  # 是否发送通知
+    # ===== 高级（P2）=====
+    dst_path_secondary: Optional[str] = ""  # 第二目的地（异地副本），留空 = 不复制
+    timeout_min: int = 0                 # 单次执行超时（分钟）；0 = 不限制
+    retries: int = 0                     # 失败重试次数
+    bandwidth_limit: int = 0             # 带宽限制 KB/s（仅云盘 sync 生效）；0 = 不限
+
 class BackupHistorySchema(BaseModel):
     id: int
     task_id: str
@@ -41,8 +55,14 @@ class BackupHistorySchema(BaseModel):
     status: str
     mode: str
     size: float
+    file_count: int = 0
     message: Optional[str]
-    output_path: Optional[str]
+    output_path: Optional[str] = None
+    checksum: Optional[str] = None
+    phase: Optional[str] = None
+    progress: int = 0
+    run_trigger: Optional[str] = "manual"
+    restored_at: Optional[datetime] = None
 
     class Config:
         from_attributes = True

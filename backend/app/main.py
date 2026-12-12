@@ -152,6 +152,8 @@ async def startup_event():
     # 启动备份任务调度器
     from app.services.backup_service import BackupService
     asyncio.create_task(BackupService.start_scheduler())
+    # 对账上次未跑完的备份记录（服务重启后 running 记录标记为中断）
+    asyncio.create_task(BackupService.reconcile_stale_running())
     
     # 启动会话清理任务调度器
     from app.services.session_cleanup_service import SessionCleanupService

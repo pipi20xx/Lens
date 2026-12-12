@@ -1,4 +1,4 @@
-import { api } from './client'
+import { api, downloadFile } from './client'
 
 export interface BackupTask {
   id?: string
@@ -14,6 +14,7 @@ export interface BackupTask {
   schedule_type: string // 'cron', 'interval'
   schedule_value: string
   ignore_patterns: string[]
+  include_paths?: string[] // 选择性备份：只备份源目录下这些相对子路径（目录/文件）；空 = 整个源目录
   host_id: string
   // PostgreSQL 支持
   pgsql_host_id?: string
@@ -22,6 +23,17 @@ export interface BackupTask {
   repo_list?: string[] // 仓库 full_name；留空 = 备份全部可见仓库
   repo_format?: string // 'tar.gz' | 'zip'
   repo_ref?: string // 留空 = 各仓库自己的默认分支
+  // 保留策略
+  retention_count?: number // 最多保留份数；0 = 不限
+  retention_days?: number // 最长保留天数；0 = 不限
+  // 校验与通知
+  verify_after_backup?: boolean
+  notify?: boolean
+  // 高级
+  dst_path_secondary?: string
+  timeout_min?: number
+  retries?: number
+  bandwidth_limit?: number
   // 兼容旧字段名
   gitea_repos?: string[]
   gitea_format?: string
@@ -50,8 +62,14 @@ export interface BackupHistory {
   status: string
   mode: string
   size: number
+  file_count?: number
   message?: string
   output_path?: string
+  checksum?: string
+  phase?: string
+  progress?: number
+  run_trigger?: string
+  restored_at?: string
 }
 
 export interface PathBrowserItem {
@@ -59,6 +77,42 @@ export interface PathBrowserItem {
   is_dir: boolean
   path: string
   size: number
+}
+
+export interface HistoryQuery {
+  task_id?: string
+  status?: string
+  mode?: string
+  q?: string
+  limit?: number
+  offset?: number
+}
+
+export interface BackupStats {
+  task_count: number
+  enabled_count: number
+  history_count: number
+  success_count: number
+  failed_count: number
+  running_count: number
+  total_size_mb: number
+  last_run?: string | null
+}
+
+export interface ScheduleStatusItem {
+  task_id: string
+  enabled: boolean
+  mounted: boolean
+  next_run?: string | null
+  error?: string | null
+}
+
+export interface RestoreOptions {
+  clearDst?: boolean
+  targetPath?: string
+  dryRun?: boolean
+  singlePath?: string
+  snapshot?: boolean
 }
 
 export const backupApi = {
@@ -75,15 +129,45 @@ export const backupApi = {
 
   deleteTask: (id: string) => api.delete(`/api/backup/tasks/${id}`),
 
+  cloneTask: (id: string) => api.post<BackupTask>(`/api/backup/tasks/${id}/clone`),
+
+  batchTasks: (action: 'enable' | 'disable' | 'run' | 'delete', ids: string[]) =>
+    api.post('/api/backup/tasks/batch', { action, ids }),
+
   runTask: (id: string) => api.post(`/api/backup/tasks/${id}/run`),
 
+  getScheduleStatus: () => api.get<ScheduleStatusItem[]>('/api/backup/schedule-status'),
+
+  getStats: () => api.get<BackupStats>('/api/backup/stats'),
+
+  cleanup: () => api.post<{ removed: number; message: string }>('/api/backup/cleanup'),
+
   // ========== 备份历史 ==========
-  getHistory: (taskId?: string) =>
-    api.get<BackupHistory[]>('/api/backup/history', { params: { task_id: taskId } }),
+  getHistory: (params?: HistoryQuery) =>
+    api.get<BackupHistory[]>('/api/backup/history', { params: params as any }),
+
+  countHistory: (params?: HistoryQuery) =>
+    api.get<{ total: number }>('/api/backup/history/count', { params: params as any }),
+
+  deleteHistory: (id: number) => api.delete(`/api/backup/history/${id}`),
+
+  verifyHistory: (id: number) =>
+    api.post<{ success: boolean; message: string }>(`/api/backup/history/${id}/verify`),
+
+  downloadHistory: (id: number, filename?: string) =>
+    downloadFile(`/api/backup/history/${id}/download`, filename),
 
   // 还原备份
-  restoreBackup: (historyId: number, clearDst: boolean = false) =>
-    api.post(`/api/backup/history/${historyId}/restore`, null, { params: { clear_dst: clearDst } }),
+  restoreBackup: (historyId: number, opts: RestoreOptions = {}) => {
+    const params: Record<string, any> = {
+      clear_dst: opts.clearDst ?? false,
+      dry_run: opts.dryRun ?? false,
+      snapshot: opts.snapshot ?? false,
+    }
+    if (opts.targetPath) params.target_path = opts.targetPath
+    if (opts.singlePath) params.single_path = opts.singlePath
+    return api.post(`/api/backup/history/${historyId}/restore`, null, { params })
+  },
 
   // ========== 路径浏览器 ==========
   browsePath: (path: string) =>
