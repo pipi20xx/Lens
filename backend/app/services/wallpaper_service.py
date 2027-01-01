@@ -18,15 +18,26 @@
 """
 import asyncio
 import hashlib
+import io
+import ipaddress
 import json
 import logging
 import os
 import re
+import socket
+import stat
 import time
 import uuid
 from typing import Dict, List, Optional, Tuple
+from urllib.parse import urljoin, urlsplit
 
 import httpx
+
+try:
+    from PIL import Image, ImageFile
+except ImportError:
+    Image = None
+    ImageFile = None
 
 from app.core.config_manager import get_config, save_config
 from app.core.paths import WALLPAPER_DIR
@@ -38,6 +49,23 @@ LIBRARY_INDEX_PATH = os.path.join(WALLPAPER_DIR, "library.json")
 
 ALLOWED_EXTENSIONS = {".jpg", ".jpeg", ".png", ".webp", ".gif", ".bmp"}
 MAX_FILE_SIZE = 10 * 1024 * 1024
+MAX_IMAGE_PIXELS = 40_000_000
+MAX_IMAGE_FRAMES = 60
+MAX_WALLPAPER_REDIRECTS = 5
+MAX_WALLPAPER_URL_LENGTH = 2048
+STREAM_CHUNK_SIZE = 65536
+
+_EXTRA_BLOCKED_IPV4_NETS = (
+    ipaddress.ip_network("0.0.0.0/8"),
+    ipaddress.ip_network("100.64.0.0/10"),   # CGNAT (RFC 6598)
+    ipaddress.ip_network("192.0.0.0/24"),    # IETF Protocol Assignments
+    ipaddress.ip_network("198.18.0.0/15"),   # Benchmarking
+    ipaddress.ip_network("240.0.0.0/4"),     # Reserved
+)
+_NAT64_NETS = (
+    ipaddress.ip_network("64:ff9b::/96"),
+    ipaddress.ip_network("64:ff9b:1::/48"),
+)
 
 # 历史图按设备分别计数，每个设备最多保留 HISTORY_LIMIT 张
 # （清理最旧的条目，但不会清理当前配置引用与当前就绪图）
@@ -261,19 +289,78 @@ def resolve_wallpaper_target(cfg: Optional[Dict] = None, device: str = DEVICE_PC
     return _SOURCE_BY_ID[DEFAULT_WALLPAPER_CONFIG["api_source_id"]]["url"]
 
 
+_PIL_FORMAT_TO_MIME = {
+    "JPEG": "image/jpeg",
+    "PNG": "image/png",
+    "WEBP": "image/webp",
+    "GIF": "image/gif",
+    "BMP": "image/bmp",
+}
+
+
+def detect_image_content_type(data: bytes) -> Optional[str]:
+    """根据文件头魔数与受限完整图像解码校验有效图片，返回安全的图片 MIME 类型。"""
+    if not data or len(data) < 16 or len(data) > MAX_FILE_SIZE:
+        return None
+
+    magic_mime: Optional[str] = None
+    if data[:3] == b'\xff\xd8\xff':  # JPEG
+        magic_mime = "image/jpeg"
+    elif data[:8] == b'\x89PNG\r\n\x1a\n':  # PNG
+        magic_mime = "image/png"
+    elif data[:4] == b'RIFF' and data[8:12] == b'WEBP':  # WebP
+        magic_mime = "image/webp"
+    elif data[:6] in (b'GIF87a', b'GIF89a'):  # GIF
+        magic_mime = "image/gif"
+    elif data[:2] == b'BM' and len(data) >= 26:  # BMP
+        magic_mime = "image/bmp"
+
+    if magic_mime is None:
+        return None
+
+    # 无 Pillow 时拒绝放行，避免仅凭魔数误判畸形或截断文件
+    if Image is None:
+        return None
+
+    try:
+        with Image.open(io.BytesIO(data)) as img:
+            fmt = (img.format or "").upper()
+            decoded_mime = _PIL_FORMAT_TO_MIME.get(fmt)
+            if decoded_mime != magic_mime:
+                return None
+            width, height = img.size
+            if width <= 0 or height <= 0 or width * height > MAX_IMAGE_PIXELS:
+                return None
+            img.verify()
+
+        # verify() 不解码像素数据；重新打开并按序逐帧解码（不触发 n_frames 全量扫描），严格限制帧数与累计像素
+        with Image.open(io.BytesIO(data)) as img_decode:
+            total_pixels = 0
+            frame_idx = 0
+            while True:
+                if frame_idx >= MAX_IMAGE_FRAMES:
+                    return None
+                width, height = img_decode.size
+                if width <= 0 or height <= 0:
+                    return None
+                total_pixels += width * height
+                if total_pixels > MAX_IMAGE_PIXELS:
+                    return None
+                img_decode.load()
+                frame_idx += 1
+                try:
+                    img_decode.seek(frame_idx)
+                except EOFError:
+                    break
+    except Exception:
+        return None
+
+    return magic_mime
+
+
 def is_valid_image(data: bytes) -> bool:
     """校验数据是否为有效图片。"""
-    if not data or len(data) < 16:
-        return False
-    if data[:3] == b'\xff\xd8\xff':  # JPEG
-        return True
-    if data[:8] == b'\x89PNG\r\n\x1a\n':  # PNG
-        return True
-    if data[:4] == b'RIFF' and data[8:12] == b'WEBP':  # WebP
-        return True
-    if data[:6] in (b'GIF87a', b'GIF89a'):  # GIF
-        return True
-    return False
+    return detect_image_content_type(data) is not None
 
 
 def _compute_source_key(source_type: str, source_id: str, source_url: str) -> Optional[str]:
@@ -507,9 +594,11 @@ def _prune_library(library: List[Dict]) -> List[Dict]:
                 remove_names.add(name)
 
     for name in remove_names:
-        filepath = os.path.join(WALLPAPER_DIR, name)
+        filepath = resolve_safe_wallpaper_path(name)
+        if not filepath:
+            continue
         try:
-            if os.path.exists(filepath):
+            if not os.path.islink(filepath) and os.path.isfile(filepath):
                 os.remove(filepath)
         except OSError:
             pass
@@ -574,12 +663,70 @@ def record_history(
     return filename
 
 
+def is_public_wallpaper_request(method: str, path: str, query_params) -> bool:
+    """判断壁纸相关请求是否允许免鉴权访问（供 HTTP 中间件与测试共用）。
+
+    - 仅允许 GET/HEAD 访问不带 url/refresh 参数的 /api/appearance/wallpaper_proxy（登录页展示配置壁纸）；
+    - 仅允许 GET/HEAD 访问单段安全文件名的 /api/appearance/wallpaper/uploads/{filename}；
+    - 任何 DELETE、显式 url=、refresh=true 或路径穿越均必须走鉴权。
+    """
+    if method not in ("GET", "HEAD"):
+        return False
+
+    if path == "/api/appearance/wallpaper_proxy":
+        url_values = query_params.getlist("url") if hasattr(query_params, "getlist") else []
+        refresh_values = query_params.getlist("refresh") if hasattr(query_params, "getlist") else []
+        if any((v or "").strip() for v in url_values):
+            return False
+        if any((v or "").strip().lower() not in ("", "0", "false", "no", "off", "f", "n") for v in refresh_values):
+            return False
+        return True
+
+    prefix = "/api/appearance/wallpaper/uploads/"
+    if path.startswith(prefix):
+        rel = path[len(prefix):]
+        return bool(rel) and "/" not in rel and "\\" not in rel and ".." not in rel
+
+    return False
+
+
+def resolve_safe_wallpaper_path(filename: str) -> Optional[str]:
+    """校验壁纸文件名并将其严格限制在 WALLPAPER_DIR 内的常规图片文件。"""
+    if not isinstance(filename, str) or not filename:
+        return None
+    if any(ord(ch) < 32 for ch in filename):
+        return None
+    if filename in (".", "..") or "/" in filename or "\\" in filename:
+        return None
+    if os.path.basename(filename) != filename:
+        return None
+    ext = os.path.splitext(filename)[1].lower()
+    if ext not in ALLOWED_EXTENSIONS:
+        return None
+
+    real_root = os.path.realpath(WALLPAPER_DIR)
+    candidate = os.path.join(WALLPAPER_DIR, filename)
+    if os.path.islink(candidate):
+        return None
+    real_path = os.path.realpath(candidate)
+    try:
+        if os.path.commonpath([real_root, real_path]) != real_root or real_path == real_root:
+            return None
+    except ValueError:
+        return None
+    return real_path
+
+
 def remove_library_entry(filename: str, origin: str) -> bool:
     """删除图库中某个文件（文件 + 索引）。"""
     _ensure_wallpaper_dir()
-    filepath = os.path.join(WALLPAPER_DIR, filename)
+    filepath = resolve_safe_wallpaper_path(filename)
+    if not filepath:
+        return False
     try:
-        if os.path.exists(filepath):
+        if os.path.islink(filepath):
+            return False
+        if os.path.isfile(filepath):
             os.remove(filepath)
     except OSError:
         return False
@@ -592,17 +739,35 @@ def remove_library_entry(filename: str, origin: str) -> bool:
 
 def read_local_image(filename: str) -> Optional[Tuple[bytes, str]]:
     """读取本地图库图片，返回 (内容, content_type)。"""
-    filepath = os.path.join(WALLPAPER_DIR, filename)
-    if not os.path.exists(filepath):
+    filepath = resolve_safe_wallpaper_path(filename)
+    if not filepath:
         return None
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
     try:
-        with open(filepath, "rb") as f:
-            content = f.read()
+        fd = os.open(filepath, flags)
     except OSError:
         return None
-    if not content:
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode) or st.st_size <= 0 or st.st_size > MAX_FILE_SIZE:
+            return None
+        with os.fdopen(fd, "rb") as f:
+            fd = -1
+            content = f.read(MAX_FILE_SIZE + 1)
+    except OSError:
         return None
-    return content, content_type_for_filename(filename)
+    finally:
+        if fd >= 0:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+    if not content or len(content) > MAX_FILE_SIZE:
+        return None
+    detected_ct = detect_image_content_type(content)
+    if detected_ct is None:
+        return None
+    return content, detected_ct
 
 
 # ── 后台预取 ──────────────────────────────────────────────
@@ -617,6 +782,279 @@ _fail_streak: Dict[str, int] = {device: 0 for device in SUPPORTED_DEVICES}
 
 class WallpaperSourceError(Exception):
     """壁纸源没能给出可用图片。消息本身就是给日志 / 接口看的人话原因。"""
+
+
+class UnsafeWallpaperUrlError(WallpaperSourceError):
+    """壁纸 URL 不合法或指向非公网/受限地址（SSRF 防护拦截）。"""
+
+
+def _is_public_ip(ip_obj: ipaddress._BaseAddress) -> bool:
+    """判断单个 IP 是否严格为可路由公网单播地址（拦截回环/私网/链路本地/CGNAT/映射地址）。"""
+    if isinstance(ip_obj, ipaddress.IPv6Address):
+        if ip_obj.ipv4_mapped is not None:
+            return _is_public_ip(ip_obj.ipv4_mapped)
+        if ip_obj.sixtofour is not None:
+            return _is_public_ip(ip_obj.sixtofour)
+        if ip_obj.teredo is not None:
+            server_ip, client_ip = ip_obj.teredo
+            return _is_public_ip(server_ip) and _is_public_ip(client_ip)
+        for nat64_net in _NAT64_NETS:
+            if ip_obj in nat64_net:
+                return False
+        if (
+            not ip_obj.is_global
+            or ip_obj.is_private
+            or ip_obj.is_loopback
+            or ip_obj.is_link_local
+            or ip_obj.is_multicast
+            or ip_obj.is_reserved
+            or ip_obj.is_unspecified
+            or ip_obj.is_site_local
+        ):
+            return False
+        return True
+
+    if isinstance(ip_obj, ipaddress.IPv4Address):
+        if (
+            not ip_obj.is_global
+            or ip_obj.is_private
+            or ip_obj.is_loopback
+            or ip_obj.is_link_local
+            or ip_obj.is_multicast
+            or ip_obj.is_reserved
+            or ip_obj.is_unspecified
+        ):
+            return False
+        for blocked_net in _EXTRA_BLOCKED_IPV4_NETS:
+            if ip_obj in blocked_net:
+                return False
+        return True
+
+    return False
+
+
+def validate_public_http_url(url: str) -> Tuple[str, str, int, List[str]]:
+    """校验外部壁纸 URL 并解析出全部公网 IP。
+
+    返回 (scheme, ascii_hostname, port, pinned_public_ips)。
+    不合法、解析失败或任一解析结果落入非公网网段均抛出 UnsafeWallpaperUrlError。
+    """
+    if not isinstance(url, str):
+        raise UnsafeWallpaperUrlError("无效的壁纸 URL")
+    cleaned = url.strip()
+    if not cleaned or len(cleaned) > MAX_WALLPAPER_URL_LENGTH:
+        raise UnsafeWallpaperUrlError("壁纸 URL 长度无效")
+    if any(ord(ch) < 32 or ch.isspace() for ch in cleaned):
+        raise UnsafeWallpaperUrlError("壁纸 URL 包含非法字符")
+
+    try:
+        parsed = urlsplit(cleaned)
+    except ValueError:
+        raise UnsafeWallpaperUrlError("壁纸 URL 格式无效")
+    scheme = (parsed.scheme or "").lower()
+    if scheme not in ("http", "https"):
+        raise UnsafeWallpaperUrlError("只允许 http/https 壁纸地址")
+    if parsed.username is not None or parsed.password is not None:
+        raise UnsafeWallpaperUrlError("壁纸地址不允许携带认证信息")
+
+    raw_host = parsed.hostname
+    if not raw_host or "%" in raw_host:
+        raise UnsafeWallpaperUrlError("壁纸地址缺少有效主机名")
+
+    try:
+        port = parsed.port or (443 if scheme == "https" else 80)
+    except ValueError:
+        raise UnsafeWallpaperUrlError("壁纸地址端口无效")
+    if not (1 <= port <= 65535):
+        raise UnsafeWallpaperUrlError("壁纸地址端口无效")
+
+    normalized_host = raw_host.rstrip(".").lower()
+    if not normalized_host or normalized_host == "localhost" or normalized_host.endswith(
+        (".localhost", ".local", ".internal")
+    ):
+        raise UnsafeWallpaperUrlError("不允许访问本地或内网主机")
+
+    # 直接 IP 字面量
+    try:
+        literal_ip = ipaddress.ip_address(raw_host)
+    except ValueError:
+        literal_ip = None
+
+    if literal_ip is not None:
+        if not _is_public_ip(literal_ip):
+            raise UnsafeWallpaperUrlError("不允许访问非公网 IP 地址")
+        return scheme, str(literal_ip), port, [str(literal_ip)]
+
+    try:
+        ascii_host = normalized_host.encode("idna").decode("ascii")
+    except UnicodeError:
+        raise UnsafeWallpaperUrlError("壁纸主机名格式无效")
+
+    try:
+        addr_infos = socket.getaddrinfo(ascii_host, port, type=socket.SOCK_STREAM)
+    except socket.gaierror:
+        raise UnsafeWallpaperUrlError("壁纸主机名无法解析")
+
+    pinned_ips: List[str] = []
+    seen = set()
+    for info in addr_infos:
+        sockaddr = info[4]
+        if not sockaddr:
+            continue
+        ip_str = sockaddr[0].split("%", 1)[0]
+        try:
+            ip_obj = ipaddress.ip_address(ip_str)
+        except ValueError:
+            raise UnsafeWallpaperUrlError("壁纸主机解析结果无效")
+        if not _is_public_ip(ip_obj):
+            raise UnsafeWallpaperUrlError("不允许访问解析到非公网地址的主机")
+        canonical_ip = str(ip_obj)
+        if canonical_ip not in seen:
+            seen.add(canonical_ip)
+            pinned_ips.append(canonical_ip)
+
+    if not pinned_ips:
+        raise UnsafeWallpaperUrlError("壁纸主机未解析到可用公网地址")
+
+    return scheme, ascii_host, port, pinned_ips
+
+
+def _build_pinned_request_parts(
+    url: str, scheme: str, ascii_host: str, port: int, pinned_ip: str
+) -> Tuple[str, Dict[str, str], Dict[str, str]]:
+    """构造直连已校验公网 IP 的请求 URL、Host 头和 TLS SNI 扩展（防止 DNS 重绑定）。"""
+    parsed = urlsplit(url)
+    path = parsed.path or "/"
+    if parsed.query:
+        path = f"{path}?{parsed.query}"
+
+    ip_obj = ipaddress.ip_address(pinned_ip)
+    ip_host = f"[{pinned_ip}]" if isinstance(ip_obj, ipaddress.IPv6Address) else pinned_ip
+    default_port = 443 if scheme == "https" else 80
+    pinned_netloc = ip_host if port == default_port else f"{ip_host}:{port}"
+    pinned_url = f"{scheme}://{pinned_netloc}{path}"
+
+    try:
+        host_is_v6 = isinstance(ipaddress.ip_address(ascii_host), ipaddress.IPv6Address)
+    except ValueError:
+        host_is_v6 = False
+    host_display = f"[{ascii_host}]" if host_is_v6 else ascii_host
+    host_header = host_display if port == default_port else f"{host_display}:{port}"
+
+    headers = {"Host": host_header, "Accept-Encoding": "identity"}
+    extensions: Dict[str, str] = {}
+    if scheme == "https":
+        extensions["sni_hostname"] = ascii_host
+    return pinned_url, headers, extensions
+
+
+async def _fetch_single_hop_pinned(
+    client: httpx.AsyncClient, url: str
+) -> Tuple[int, httpx.Headers, bytes, str]:
+    """校验当前 URL 并直连其已校验公网 IP，流式读取未压缩响应并限制最大字节数。"""
+    scheme, ascii_host, port, pinned_ips = await asyncio.to_thread(validate_public_http_url, url)
+
+    last_connect_err: Optional[Exception] = None
+    for pinned_ip in pinned_ips:
+        pinned_url, headers, extensions = _build_pinned_request_parts(
+            url, scheme, ascii_host, port, pinned_ip
+        )
+        try:
+            async with client.stream(
+                "GET", pinned_url, headers=headers, extensions=extensions
+            ) as resp:
+                status_code = resp.status_code
+                resp_headers = resp.headers
+                if status_code in (301, 302, 303, 307, 308):
+                    return status_code, resp_headers, b"", url
+
+                content_encoding = (resp_headers.get("content-encoding") or "").strip().lower()
+                if content_encoding and content_encoding != "identity":
+                    raise WallpaperSourceError("不支持压缩编码的壁纸响应")
+
+                cl_header = resp_headers.get("content-length")
+                if cl_header is not None:
+                    try:
+                        if int(cl_header) > MAX_FILE_SIZE:
+                            raise WallpaperSourceError("壁纸响应体积超过 10MB 限制")
+                    except ValueError:
+                        pass
+
+                chunks: List[bytes] = []
+                total = 0
+                async for chunk in resp.aiter_raw(chunk_size=STREAM_CHUNK_SIZE):
+                    total += len(chunk)
+                    if total > MAX_FILE_SIZE:
+                        raise WallpaperSourceError("壁纸响应体积超过 10MB 限制")
+                    chunks.append(chunk)
+                return status_code, resp_headers, b"".join(chunks), url
+        except (httpx.ConnectError, httpx.ConnectTimeout) as e:
+            last_connect_err = e
+            continue
+
+    assert last_connect_err is not None
+    raise last_connect_err
+
+
+async def _fetch_safe_public_image_impl(
+    url: str, timeout: float, client_kwargs: Optional[Dict] = None
+) -> Tuple[bytes, str]:
+    current_url = (url or "").strip()
+    kwargs = {"timeout": timeout, "follow_redirects": False, "trust_env": False}
+    if client_kwargs:
+        kwargs.update(client_kwargs)
+    async with httpx.AsyncClient(**kwargs) as client:
+        for _ in range(MAX_WALLPAPER_REDIRECTS + 1):
+            try:
+                status_code, resp_headers, body, logical_url = await _fetch_single_hop_pinned(
+                    client, current_url
+                )
+            except UnsafeWallpaperUrlError:
+                raise
+            except WallpaperSourceError:
+                raise
+            except httpx.RequestError as e:
+                raise WallpaperSourceError(f"请求失败（{type(e).__name__}: {e}）") from e
+
+            if status_code in (301, 302, 303, 307, 308):
+                location = (resp_headers.get("location") or "").strip()
+                if not location:
+                    raise WallpaperSourceError(f"重定向缺少 Location 头（HTTP {status_code}）")
+                try:
+                    current_url = urljoin(logical_url, location)
+                except ValueError as e:
+                    raise UnsafeWallpaperUrlError("壁纸重定向地址无效") from e
+                continue
+
+            detected_ct = detect_image_content_type(body)
+            if status_code == 200 and detected_ct is not None:
+                return body, detected_ct
+
+            safe_headers = {}
+            if resp_headers.get("content-type"):
+                safe_headers["content-type"] = resp_headers.get("content-type")
+            pseudo_resp = httpx.Response(
+                status_code=status_code,
+                headers=safe_headers,
+                content=body,
+                request=httpx.Request("GET", logical_url),
+            )
+            raise WallpaperSourceError(describe_bad_image_response(pseudo_resp))
+
+    raise WallpaperSourceError("壁纸源重定向次数过多")
+
+
+async def fetch_safe_public_image(
+    url: str, timeout: float = 10.0, client_kwargs: Optional[Dict] = None
+) -> Tuple[bytes, str]:
+    """安全拉取公网壁纸图片：逐跳校验公网 IP、固定连接 IP（防 DNS 重绑定）、限制重定向与响应大小与总耗时。"""
+    try:
+        return await asyncio.wait_for(
+            _fetch_safe_public_image_impl(url, timeout, client_kwargs=client_kwargs),
+            timeout=timeout,
+        )
+    except asyncio.TimeoutError as e:
+        raise WallpaperSourceError("壁纸代理下载超时") from e
 
 
 def _html_title(body: bytes) -> str:
@@ -678,23 +1116,16 @@ async def _download_online(url: str) -> Tuple[bytes, str]:
     """下载在线壁纸并校验，返回 (内容, content_type)；失败抛 `WallpaperSourceError`。
 
     失败会按 `FETCH_ATTEMPTS` 重抽（随机源换一次抽签常常就好了）；
-    非 http/https 地址不重试，直接抛。
+    非法或指向非公网的地址不重试，直接抛 `UnsafeWallpaperUrlError`。
     """
-    if not url.startswith(("http://", "https://")):
-        raise WallpaperSourceError(f"不支持的地址（只允许 http/https）：{url}")
-
     problems: List[str] = []
     for _ in range(FETCH_ATTEMPTS):
         try:
-            async with httpx.AsyncClient(timeout=15, follow_redirects=True) as client:
-                resp = await client.get(url)
-        except httpx.RequestError as e:
-            problems.append(f"请求失败（{type(e).__name__}: {e}）")
-            continue
-
-        if resp.status_code == 200 and is_valid_image(resp.content):
-            return resp.content, resp.headers.get("content-type", "image/jpeg")
-        problems.append(describe_bad_image_response(resp))
+            return await fetch_safe_public_image(url, timeout=15.0)
+        except UnsafeWallpaperUrlError:
+            raise
+        except WallpaperSourceError as e:
+            problems.append(str(e))
 
     # 两次结果常常一模一样，去重后更好读
     raise WallpaperSourceError("；".join(dict.fromkeys(problems)))

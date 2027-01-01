@@ -11,21 +11,27 @@ import uuid
 import asyncio
 import logging
 
-import httpx
 from fastapi import APIRouter, UploadFile, File, HTTPException, Query, Request
 from fastapi.responses import Response
 
+from app.core.security import verify_request_token
+from app.services import wallpaper_service as _wallpaper_service
+from app.services.config_service import ConfigService
 from app.services.wallpaper_service import (
+    ALLOWED_EXTENSIONS,
     DEFAULT_WALLPAPER_CONFIG,
     DEVICE_ANY,
     DEVICE_LABELS,
     SUPPORTED_DEVICES,
     WALLPAPER_API_SOURCES,
     WALLPAPER_DIR,
-    describe_bad_image_response,
+    STREAM_CHUNK_SIZE,
+    UnsafeWallpaperUrlError,
+    WallpaperSourceError,
+    detect_image_content_type,
+    fetch_safe_public_image,
     find_latest_history_for_source,
     get_wallpaper_config,
-    is_valid_image,
     list_history,
     list_uploads,
     notify_wallpaper_config_changed,
@@ -33,15 +39,14 @@ from app.services.wallpaper_service import (
     record_history,
     remove_library_entry,
     resolve_device,
+    resolve_safe_wallpaper_path,
     resolve_wallpaper_target,
     save_wallpaper_config,
+    validate_public_http_url,
 )
 
 logger = logging.getLogger(__name__)
 router = APIRouter()
-
-ALLOWED_EXTENSIONS = {".jpg", ".jpeg", ".png", ".webp", ".gif", ".bmp"}
-MAX_FILE_SIZE = 10 * 1024 * 1024  # 10MB
 
 
 # ── 壁纸源列表 / 配置读写 ───────────────────────────────────
@@ -99,6 +104,23 @@ async def update_wallpaper_config_route(
             current["refresh_interval"] = int(payload["cache_ttl"])
         except (TypeError, ValueError):
             pass
+
+    for field in ("upload_filename", "history_filename"):
+        val = current.get(field)
+        if val is not None and val != "":
+            if not isinstance(val, str) or resolve_safe_wallpaper_path(val) is None:
+                raise HTTPException(status_code=400, detail=f"无效的壁纸文件名: {field}")
+
+    custom_url = current.get("custom_url")
+    if custom_url is not None and str(custom_url).strip() != "":
+        if not isinstance(custom_url, str):
+            raise HTTPException(status_code=400, detail="无效的壁纸 URL")
+        try:
+            await asyncio.to_thread(validate_public_http_url, custom_url.strip())
+        except UnsafeWallpaperUrlError as e:
+            raise HTTPException(status_code=400, detail=str(e))
+        current["custom_url"] = custom_url.strip()
+
     save_wallpaper_config(target, current)
     notify_wallpaper_config_changed(target)
     logger.info(f"壁纸配置已更新（{DEVICE_LABELS.get(target, target)}）: {current}")
@@ -123,6 +145,8 @@ async def list_wallpaper_history(device: str = Query("", description="访问设�
 @router.get("/wallpaper/uploads/{filename}")
 async def get_wallpaper_upload(filename: str):
     """读取本地壁纸图片（上传/历史通用）"""
+    if resolve_safe_wallpaper_path(filename) is None:
+        raise HTTPException(status_code=400, detail="无效的图片文件名")
     result = await asyncio.to_thread(read_local_image, filename)
     if result is None:
         raise HTTPException(status_code=404, detail="图片不存在")
@@ -133,6 +157,7 @@ async def get_wallpaper_upload(filename: str):
         headers={
             "Cache-Control": "no-store",
             "Access-Control-Allow-Origin": "*",
+            "X-Content-Type-Options": "nosniff",
         },
     )
 
@@ -146,9 +171,21 @@ async def upload_wallpaper(file: UploadFile = File(...)):
     if ext not in ALLOWED_EXTENSIONS:
         raise HTTPException(status_code=400, detail=f"不支持的文件格式: {ext}")
 
-    content = await file.read()
-    if len(content) > MAX_FILE_SIZE:
-        raise HTTPException(status_code=400, detail="文件大小超过 10MB 限制")
+    max_file_size = _wallpaper_service.MAX_FILE_SIZE
+    chunks = []
+    total_size = 0
+    while True:
+        chunk = await file.read(STREAM_CHUNK_SIZE)
+        if not chunk:
+            break
+        total_size += len(chunk)
+        if total_size > max_file_size:
+            raise HTTPException(status_code=413, detail="文件大小超过 10MB 限制")
+        chunks.append(chunk)
+    content = b"".join(chunks)
+
+    if detect_image_content_type(content) is None:
+        raise HTTPException(status_code=400, detail="无效的图片文件内容")
 
     filename = f"{uuid.uuid4().hex}{ext}"
     filepath = os.path.join(WALLPAPER_DIR, filename)
@@ -165,8 +202,10 @@ async def upload_wallpaper(file: UploadFile = File(...)):
 @router.delete("/wallpaper/uploads/{filename}")
 async def delete_wallpaper_upload(filename: str):
     """删除已上传的壁纸图片"""
-    filepath = os.path.join(WALLPAPER_DIR, filename)
-    if not await asyncio.to_thread(os.path.exists, filepath):
+    filepath = resolve_safe_wallpaper_path(filename)
+    if filepath is None:
+        raise HTTPException(status_code=400, detail="无效的图片文件名")
+    if not await asyncio.to_thread(os.path.isfile, filepath):
         raise HTTPException(status_code=404, detail="图片不存在")
 
     await asyncio.to_thread(remove_library_entry, filename, "upload")
@@ -182,8 +221,10 @@ async def delete_wallpaper_upload(filename: str):
 @router.delete("/wallpaper/history/{filename}")
 async def delete_wallpaper_history(filename: str):
     """删除历史壁纸图片"""
-    filepath = os.path.join(WALLPAPER_DIR, filename)
-    if not await asyncio.to_thread(os.path.exists, filepath):
+    filepath = resolve_safe_wallpaper_path(filename)
+    if filepath is None:
+        raise HTTPException(status_code=400, detail="无效的图片文件名")
+    if not await asyncio.to_thread(os.path.isfile, filepath):
         raise HTTPException(status_code=404, detail="图片不存在")
 
     await asyncio.to_thread(remove_library_entry, filename, "auto")
@@ -193,6 +234,18 @@ async def delete_wallpaper_history(filename: str):
 
     logger.info(f"历史壁纸已删除: {filename}")
     return {"success": True}
+
+
+async def _require_api_auth_if_enabled(request: Request) -> None:
+    """当系统开启 API 鉴权时，校验请求 Bearer Token。"""
+    api_auth_enabled_val = await ConfigService.get("auth_enabled", True)
+    api_auth_enabled = api_auth_enabled_val is True or str(api_auth_enabled_val).lower() == "true"
+    if not api_auth_enabled:
+        return
+    auth_header = request.headers.get("Authorization")
+    token = auth_header[7:].strip() if auth_header and auth_header.startswith("Bearer ") else None
+    if not await verify_request_token(token):
+        raise HTTPException(status_code=401, detail="API Authentication Required")
 
 
 # ── 壁纸代理 ───────────────────────────────────────────────
@@ -211,14 +264,20 @@ async def proxy_wallpaper(
     - 在线源：按访问设备取配置，优先返回后台预取好的最新就绪图（秒开），
       只有预取尚未完成或显式传 url 时才实时下载（超时 10s）。
     """
+    explicit_url = url.strip()
+    has_any_url_param = any(v.strip() for v in request.query_params.getlist("url"))
+    if explicit_url or has_any_url_param or refresh:
+        await _require_api_auth_if_enabled(request)
+
     device = resolve_device(device, request.headers.get("user-agent", ""))
     cfg = get_wallpaper_config(device)
-    explicit_url = url.strip()
     target_url = explicit_url if explicit_url else resolve_wallpaper_target(cfg, device)
 
     # 本地图模式
     if target_url.startswith("local:"):
         filename = target_url[6:]
+        if resolve_safe_wallpaper_path(filename) is None:
+            raise HTTPException(status_code=400, detail="无效的壁纸文件名")
         result = await asyncio.to_thread(read_local_image, filename)
         if result is None:
             raise HTTPException(status_code=404, detail="壁纸图片不存在")
@@ -229,6 +288,7 @@ async def proxy_wallpaper(
             headers={
                 "Cache-Control": "no-store",
                 "Access-Control-Allow-Origin": "*",
+                "X-Content-Type-Options": "nosniff",
             },
         )
 
@@ -248,6 +308,7 @@ async def proxy_wallpaper(
                     headers={
                         "Cache-Control": "no-store",
                         "Access-Control-Allow-Origin": "*",
+                        "X-Content-Type-Options": "nosniff",
                         "X-Wallpaper-Source": "prefetched",
                         "X-Wallpaper-Device": device,
                     },
@@ -255,33 +316,31 @@ async def proxy_wallpaper(
 
     # 回退：同步下载（刚启动、预取尚未完成，或显式指定 URL）
     try:
-        async with httpx.AsyncClient(timeout=10, follow_redirects=True) as client:
-            resp = await client.get(target_url)
-            if resp.status_code == 200 and is_valid_image(resp.content):
-                content_type = resp.headers.get("content-type", "image/jpeg")
-                if not explicit_url:
-                    st = cfg.get("source_type", "api")
-                    # 本地图缺失时 resolve_wallpaper_target 已回落在在线源
-                    if st not in ("api", "url"):
-                        st = "api"
-                    source_id = cfg.get("api_source_id", "") if st == "api" else ""
-                    source_url = target_url if st == "url" else ""
-                    await asyncio.to_thread(
-                        record_history, resp.content, st, source_id, source_url, content_type, device
-                    )
-                return Response(
-                    content=resp.content,
-                    media_type=content_type,
-                    headers={
-                        "Cache-Control": "no-store",
-                        "Access-Control-Allow-Origin": "*",
-                        "X-Wallpaper-Device": device,
-                    },
-                )
-            else:
-                detail = describe_bad_image_response(resp)
-                logger.warning(f"[壁纸] 代理下载失败：{detail}")
-                raise HTTPException(status_code=502, detail=f"壁纸源没有返回图片：{detail}")
-    except httpx.RequestError as e:
-        logger.warning(f"壁纸代理请求失败: {e}")
-        raise HTTPException(status_code=502, detail=f"壁纸代理失败: {str(e)}")
+        content, content_type = await fetch_safe_public_image(target_url, timeout=10.0)
+    except UnsafeWallpaperUrlError as e:
+        logger.warning(f"[壁纸] 拦截不安全代理地址: {e}")
+        raise HTTPException(status_code=400, detail="不允许访问该壁纸地址")
+    except WallpaperSourceError as e:
+        logger.warning(f"[壁纸] 代理下载失败：{e}")
+        raise HTTPException(status_code=502, detail="壁纸代理请求失败")
+
+    if not explicit_url:
+        st = cfg.get("source_type", "api")
+        # 本地图缺失时 resolve_wallpaper_target 已回落在在线源
+        if st not in ("api", "url"):
+            st = "api"
+        source_id = cfg.get("api_source_id", "") if st == "api" else ""
+        source_url = target_url if st == "url" else ""
+        await asyncio.to_thread(
+            record_history, content, st, source_id, source_url, content_type, device
+        )
+    return Response(
+        content=content,
+        media_type=content_type,
+        headers={
+            "Cache-Control": "no-store",
+            "Access-Control-Allow-Origin": "*",
+            "X-Content-Type-Options": "nosniff",
+            "X-Wallpaper-Device": device,
+        },
+    )
