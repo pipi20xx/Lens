@@ -48,16 +48,22 @@ async def audit_middleware(request: Request, call_next):
     start_time = time.time()
     path = request.url.path
     
-    # --- 0. WebSocket 升级请求直接放行（由 WebSocket 端点自行鉴权）---
-    if request.headers.get("upgrade", "").lower() == "websocket":
-        return await call_next(request)
-
     # --- 1. 核心安全拦截逻辑 ---
-    # 只保留必须公开的接口：登录、图片代理、壁纸代理/上传图片、API 文档、Webhook 接收端点
+    # ASGI 的 @app.middleware("http") 仅处理 HTTP 请求，WebSocket 连接不经此中间件；
+    # 绝不能按 Upgrade 请求头放行，否则任意 HTTP 接口可被伪造头绕过鉴权。
+    from app.services.wallpaper_service import (
+        MAX_FILE_SIZE as WALLPAPER_MAX_FILE_SIZE,
+        is_public_wallpaper_request,
+    )
     public_paths = ["/api/auth/login", "/api/playback-report/image-proxy", "/api/system/docs", "/api/system/openapi.json"]
     is_api = path.startswith("/api")
-    # 使用精确匹配，避免子路径绕过；壁纸代理和上传图片、Webhook 接收端点支持路径后缀，使用前缀匹配
-    is_public = path in public_paths or path == "/" or path.startswith("/api/appearance/wallpaper_proxy") or path.startswith("/api/appearance/wallpaper/uploads/") or path.startswith("/api/webhook/receive")
+    # 使用精确匹配与只读校验，避免子路径、显式代理参数和危险 HTTP 方法绕过
+    is_public = (
+        path in public_paths
+        or path == "/"
+        or is_public_wallpaper_request(request.method, path, request.query_params)
+        or path.startswith("/api/webhook/receive")
+    )
     
     if is_api and not is_public:
         api_auth_enabled_val = await ConfigService.get("auth_enabled", True)
@@ -69,8 +75,37 @@ async def audit_middleware(request: Request, call_next):
             token = auth_header.replace("Bearer ", "") if auth_header and auth_header.startswith("Bearer ") else None
 
             if not await verify_request_token(token):
-                from fastapi.responses import JSONResponse
                 return JSONResponse(status_code=401, content={"detail": "API Authentication Required"})
+
+    # --- 1.5 壁纸上传体大小前置拦截（在 FastAPI/Starlette multipart 落盘解析之前生效） ---
+    class _UploadBodyTooLarge(Exception):
+        pass
+
+    upload_too_large = False
+    if request.method == "POST" and path == "/api/appearance/wallpaper/upload":
+        max_multipart_body = WALLPAPER_MAX_FILE_SIZE + 256 * 1024
+        cl_header = request.headers.get("content-length")
+        if cl_header is not None:
+            try:
+                if int(cl_header) > max_multipart_body:
+                    return JSONResponse(status_code=413, content={"detail": "文件大小超过 10MB 限制"})
+            except ValueError:
+                return JSONResponse(status_code=400, content={"detail": "无效的 Content-Length 请求头"})
+
+        orig_receive = request._receive
+        received_bytes = 0
+
+        async def _bounded_receive():
+            nonlocal received_bytes, upload_too_large
+            message = await orig_receive()
+            if message.get("type") == "http.request":
+                received_bytes += len(message.get("body", b""))
+                if received_bytes > max_multipart_body:
+                    upload_too_large = True
+                    raise _UploadBodyTooLarge()
+            return message
+
+        request._receive = _bounded_receive
 
     # --- 2. 审计与原始逻辑 ---
     # 排除审计路径和文件上传路径
@@ -103,7 +138,12 @@ async def audit_middleware(request: Request, call_next):
         except Exception:
             pass
     
-    response = await call_next(request)
+    try:
+        response = await call_next(request)
+    except _UploadBodyTooLarge:
+        return JSONResponse(status_code=413, content={"detail": "文件大小超过 10MB 限制"})
+    if upload_too_large:
+        return JSONResponse(status_code=413, content={"detail": "文件大小超过 10MB 限制"})
     process_time = (time.time() - start_time) * 1000
 
     should_audit = is_api and not is_excluded
